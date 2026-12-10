@@ -7,10 +7,8 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  GO_VERSION: '1.26.3'
-  GOLANGCI_LINT_VERSION: 'v2.12.1'
-  GOVULNCHECK_VERSION: 'v1.1.4'
-  GRPCURL_VERSION: 'v1.9.3'
+  GO_VERSION: '1.27.4'
+  GOVULNCHECK_VERSION: 'v1.9.0'
 
 permissions:
   contents: read
@@ -32,31 +30,49 @@ jobs:
             exit 1
           fi
 
-  lint:
-    name: Lint
+  verified:
+    name: CI passed on this commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Repository metadata checks
-        run: bash scripts/check-repository-metadata.sh
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: ${{ env.GOLANGCI_LINT_VERSION }}
-          only-new-issues: true
-          args: --config=.golangci.yml
+      - name: The tag is on main and main's CI passed on it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          status="$(gh api "repos/$REPO/compare/main...$SHA" --jq .status)"
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error::$SHA is not on main (compare status: $status); tag a commit from main"
+            exit 1
+          fi
+          for _ in $(seq 1 90); do
+            conclusions="$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=All%20Checks%20Passed&per_page=100" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions") | .conclusion // "pending"] | join(" ")')"
+            if [[ " $conclusions " == *" success "* ]]; then
+              echo "CI passed on $SHA"
+              exit 0
+            fi
+            if [[ -n "$conclusions" && " $conclusions " != *" pending "* ]]; then
+              echo "::error::CI did not pass on $SHA (conclusions: $conclusions)"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::no passing CI on $SHA after 15 minutes"
+          exit 1
 
   vuln:
     name: Vulnerability scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
+      - name: Repository metadata checks
+        run: bash scripts/check-repository-metadata.sh
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -65,107 +81,19 @@ jobs:
         run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
       - name: govulncheck
         run: govulncheck ./...
-
-  test:
-    name: Build + Test + Coverage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:16.13-alpine3.23
-        env:
-          POSTGRES_USER: keychain
-          POSTGRES_PASSWORD: keychain
-          POSTGRES_DB: keychain
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U keychain"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 12
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: go test (race + coverage)
-        env:
-          KEYCHAIN_TEST_POSTGRES_URL: postgres://keychain:keychain@localhost:5432/keychain?sslmode=disable
-        run: bash scripts/run-coverage.sh
-      - name: Coverage gate (per-package)
-        run: bash scripts/coverage-gate.sh cover.out --config .coverage-gates.yml
-
-  smoke:
-    name: Boot smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: go test -tags=smoke
-        run: |
-          if compgen -G "tests/smoke/*.go" > /dev/null; then
-            go test -tags=smoke -timeout=120s ./tests/smoke/...
-          else
-            echo "no smoke tests under tests/smoke — skipping"
-          fi
-
-  fuzz:
-    name: Fuzz smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Run fuzz targets (15s each)
-        run: bash scripts/run-go-fuzz-targets.sh 15s
-
-  docker-smoke:
-    name: Docker Smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Build image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          target: server
-          push: false
-          load: true
-          tags: keychain:release-smoke
-
-  e2e:
-    name: Docker Compose E2E
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Install grpcurl
-        run: |
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          go install github.com/fullstorydev/grpcurl/cmd/grpcurl@${{ env.GRPCURL_VERSION }}
-      - name: Run Docker Compose e2e
-        run: test/e2e/run-docker-compose-suite.sh
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
 
   build-and-push:
     name: Build and Push Image
     runs-on: ubuntu-24.04
-    needs: [version, lint, vuln, test, smoke, fuzz, docker-smoke, e2e]
+    needs: [version, verified, vuln]
     permissions:
       contents: read
       packages: write
@@ -175,9 +103,6 @@ jobs:
       tags: ${{ steps.meta.outputs.tags }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -210,8 +135,7 @@ jobs:
           target: server
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ci-docker
           sbom: true
           provenance: mode=max
           build-args: |
