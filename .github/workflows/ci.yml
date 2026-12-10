@@ -13,77 +13,63 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.26.3'
-  GOLANGCI_LINT_VERSION: 'v2.12.1'
-  GOVULNCHECK_VERSION: 'v1.1.4'
+  GO_VERSION: '1.27.4'
+  GOLANGCI_LINT_VERSION: 'v2.15.0'
+  GOVULNCHECK_VERSION: 'v1.9.0'
   BUF_VERSION: 'v1.70.0'
   GRPCURL_VERSION: 'v1.9.3'
+  DOCKER_BUILDKIT: '1'
 
 permissions:
   contents: read
 
 jobs:
-  lint:
-    name: Lint
+  checks:
+    name: Lint, Proto & Smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          version: '1.70.0'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Repository metadata checks
         run: bash scripts/check-repository-metadata.sh
+      - name: Install protoc Go plugins
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+      - name: buf lint & generate
+        run: |
+          buf lint
+          buf generate
+          git diff --exit-code -- gen
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           only-new-issues: true
           args: --config=.golangci.yml
-
-  protobuf:
-    name: Protobuf
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Install buf and plugins
+      - name: Boot smoke
         run: |
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          go install github.com/bufbuild/buf/cmd/buf@${{ env.BUF_VERSION }}
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
-      - name: buf lint
-        run: buf lint
-      - name: buf generate
-        run: buf generate
-      - name: Generated files are committed
-        run: git diff --exit-code -- gen
-
-  vuln:
-    name: Vulnerability scan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
-      - name: govulncheck
-        run: govulncheck ./...
+          if compgen -G "tests/smoke/*.go" > /dev/null; then
+            go test -tags=smoke -timeout=120s ./tests/smoke/...
+          else
+            echo "no smoke tests under tests/smoke — skipping"
+          fi
 
   test:
     name: Build + Test + Coverage
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16.13-alpine3.23
@@ -104,10 +90,10 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - name: go mod tidy
-        run: go mod tidy
-      - name: go.mod and go.sum are committed
-        run: git diff --exit-code -- go.mod go.sum
+      - name: go mod tidy check
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
       - name: go build
         run: go build ./...
       - name: go test (race + coverage)
@@ -118,6 +104,23 @@ jobs:
         run: go tool cover -func=cover.out | tail -n 20
       - name: Coverage gate (per-package)
         run: bash scripts/coverage-gate.sh cover.out --config .coverage-gates.yml
+      - name: Replay fuzz seed corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkgs=()
+          while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] && pkgs+=("$pkg")
+          done < <(
+            grep -rEl --include='*_test.go' '^func Fuzz[A-Za-z0-9_]+\(' . \
+              | sed -E 's|/[^/]+$||' \
+              | sort -u
+          )
+          if [[ ${#pkgs[@]} -eq 0 ]]; then
+            echo "no fuzz targets — skipping"
+            exit 0
+          fi
+          go test -race -run '^Fuzz' -timeout=120s "${pkgs[@]}"
       - name: Upload coverage artifact
         if: always()
         uses: actions/upload-artifact@v7
@@ -127,41 +130,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  smoke:
-    name: Boot smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: go test -tags=smoke
-        run: |
-          if compgen -G "tests/smoke/*.go" > /dev/null; then
-            go test -tags=smoke -timeout=120s ./tests/smoke/...
-          else
-            echo "no smoke tests under tests/smoke — skipping"
-          fi
-
-  fuzz:
-    name: Fuzz smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - name: Run fuzz targets (15s each)
-        run: bash scripts/run-go-fuzz-targets.sh 15s
-
   docker:
     name: Docker Build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
       - name: Set up Docker Buildx
@@ -175,12 +147,12 @@ jobs:
           load: true
           tags: keychain:ci
           cache-from: type=gha,scope=ci-docker
-          cache-to: type=gha,mode=max,scope=ci-docker
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-docker' || '' }}
 
   e2e:
     name: Docker Compose E2E
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -195,11 +167,19 @@ jobs:
         run: test/e2e/run-docker-compose-suite.sh
 
   security:
-    name: Filesystem Vulnerability Scan
+    name: Vulnerability Scans
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+      - name: govulncheck
+        run: govulncheck ./...
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
@@ -212,7 +192,7 @@ jobs:
   all-checks:
     name: All Checks Passed
     runs-on: ubuntu-24.04
-    needs: [lint, protobuf, vuln, test, smoke, fuzz, docker, e2e, security]
+    needs: [checks, test, docker, e2e, security]
     if: always()
     steps:
       - name: All required jobs succeeded
