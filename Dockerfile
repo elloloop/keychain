@@ -8,7 +8,7 @@
 #     -e KEYCHAIN_POSTGRES_URL=postgres://keychain:keychain@db:5432/keychain?sslmode=disable \
 #     keychain
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.23 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
