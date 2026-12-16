@@ -90,19 +90,88 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
 
+  build-arch:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+
+      - name: Build and push digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: server
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ matrix.arch == 'amd64' && 'type=gha,scope=ci-docker' || '' }}
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record image digest
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
   build-and-push:
-    name: Build and Push Image
+    name: Publish, Sign & Verify Multi-Arch Image
     runs-on: ubuntu-24.04
-    needs: [version, verified, vuln]
+    needs: [version, verified, vuln, build-arch]
     permissions:
       contents: read
       packages: write
       id-token: write
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.merge.outputs.digest }}
       tags: ${{ steps.meta.outputs.tags }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -125,22 +194,23 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
 
-      - name: Build and push
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          target: server
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=ci-docker
-          sbom: true
-          provenance: mode=max
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            COMMIT=${{ github.sha }}
+      - name: Create multi-arch manifest
+        id: merge
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '[:space:]' < digests/amd64.txt)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < digests/arm64.txt)"
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] && tag_args+=(-t "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" "${IMAGE}@${AMD64_DIGEST}" "${IMAGE}@${ARM64_DIGEST}"
+          first_tag="$(printf '%s\n' "$TAGS" | head -n1)"
+          digest="sha256:$(docker buildx imagetools inspect --raw "$first_tag" | sha256sum | awk '{print $1}')"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
@@ -150,9 +220,21 @@ jobs:
       - name: Sign published image (keyless OIDC)
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
         run: |
           cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Pull and run published image
+        env:
+          VERSION: ${{ github.ref_name }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          VER="${VERSION#v}"
+          docker buildx imagetools inspect "${IMAGE}:${VER}"
+          docker pull "${IMAGE}:${VER}"
+          docker run --rm "${IMAGE}:${VER}" version | tee version.txt
+          grep -q "$VER" version.txt
 
   scan-image:
     name: Scan published image (Trivy)
@@ -187,38 +269,10 @@ jobs:
           sarif_file: trivy-results.sarif
           category: trivy-image
 
-  verify-published-image:
-    name: Verify Published Image
-    runs-on: ubuntu-24.04
-    needs: [build-and-push]
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Log in to Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Pull and run published image
-        env:
-          VERSION: ${{ github.ref_name }}
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-        run: |
-          set -euo pipefail
-          VER="${VERSION#v}"
-          docker buildx imagetools inspect "${IMAGE}:${VER}"
-          docker pull "${IMAGE}:${VER}"
-          docker run --rm "${IMAGE}:${VER}" version | tee version.txt
-          grep -q "$VER" version.txt
-
   release-artifacts:
     name: GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-and-push, verify-published-image]
+    needs: [build-and-push]
     permissions:
       contents: write
     steps:
