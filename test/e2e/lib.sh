@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$E2E_DIR/../.." && pwd)"
 : "${PROJECT:=keychain-e2e}"
 : "${TARGET:=localhost:28080}"
 : "${METRICS_TARGET:=localhost:29090}"
+COMPOSE_UP_FLAGS="${COMPOSE_UP_FLAGS---build}"
 
 COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"
 
@@ -17,8 +18,9 @@ cleanup() {
 }
 
 compose_up() {
-  echo "==> docker compose up -d --build"
-  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up -d --build >/dev/null
+  echo "==> docker compose up -d ${COMPOSE_UP_FLAGS}"
+  # shellcheck disable=SC2086
+  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up -d ${COMPOSE_UP_FLAGS} >/dev/null
   wait_for_keychain
 }
 
