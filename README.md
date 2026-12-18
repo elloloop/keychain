@@ -55,6 +55,7 @@ The local stack starts Postgres and keychain:
 
 - gRPC: `localhost:28080`
 - Health: `http://localhost:29090/healthz`
+- Metrics: `http://localhost:29090/metrics`
 - Postgres: `localhost:25432`
 
 ## Configuration
@@ -65,7 +66,23 @@ KEYCHAIN_METRICS_BIND_ADDR=0.0.0.0:9090
 KEYCHAIN_POSTGRES_URL=postgres://keychain:keychain@db:5432/keychain?sslmode=disable
 KEYCHAIN_RATELIMITER_ADDR=rate-limiter:8080
 KEYCHAIN_LOG_LEVEL=info
+KEYCHAIN_TRACE_TRUSTED_CALLERS=
+KEYCHAIN_TRACE_TRUST_ALL_CALLERS=false
+
+# Opt-in OpenTelemetry export (off by default)
+# OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318
+# OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+# OTEL_SERVICE_NAME=keychain
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=1.0
 ```
+
+## Observability
+
+- **Structured logs (`stdout` + optional OTLP):** Requests emit JSON `request` lines (`method`, `result_code`, `duration_ms`, `trace_id`, `request_id`, `calling_service`, `verified_caller_ids`), `refusal` lines with fixed `reason_code` values, and `request_error` lines with `cause`. OTLP exporter failures are rate-limited to at most once per minute, and enabled providers flush up to 5s on shutdown.
+- **Traces:** One server span per gRPC call plus child client spans for store (`db.*`) and rate-limiter (`rate_limiter.Consume`) calls. Incoming `traceparent` headers are joined only for verified callers matching `KEYCHAIN_TRACE_TRUSTED_CALLERS` (or when `KEYCHAIN_TRACE_TRUST_ALL_CALLERS=true`); all other callers receive a fresh root trace linked to theirs via `trace.Link`.
+- **Metrics (`/metrics` + optional OTLP push):** Low-cardinality Prometheus metrics (`keychain_rpc_requests_total`, `keychain_rpc_duration_seconds`, `keychain_verify_results_total`, `keychain_store_op_total`, `keychain_store_op_duration_seconds`, `keychain_ratelimiter_consume_total`) with no user, tenant, key, or free-text labels.
+- See [`docs/UPGRADE.md`](./docs/UPGRADE.md) for upgrade notes and defaults.
 
 ## Consuming the API
 
