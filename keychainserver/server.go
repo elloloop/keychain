@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	apikeyv1 "github.com/elloloop/keychain/gen/apikey/v1"
+	"github.com/elloloop/keychain/internal/observability"
 	"github.com/elloloop/keychain/keychainserver/store"
 	"github.com/elloloop/keychain/pkg/keymat"
 )
@@ -52,8 +53,8 @@ func New(_ context.Context, opts Options) (*Server, error) {
 		logger = slog.New(slog.NewTextHandler(discardWriter{}, &slog.HandlerOptions{Level: slog.LevelError}))
 	}
 	return &Server{
-		store:  opts.Store,
-		rl:     opts.RateLimiter,
+		store:  wrapStoreWithTracer(opts.Store, opts.TracerProvider),
+		rl:     wrapRateLimiterWithTracer(opts.RateLimiter, opts.TracerProvider),
 		logger: logger,
 		now:    func() time.Time { return time.Now().UTC() },
 	}, nil
@@ -262,6 +263,7 @@ func (s *Server) ListKeys(ctx context.Context, req *apikeyv1.ListKeysRequest) (*
 // (touch + decrement) happen only on a VALID decision.
 func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) (*apikeyv1.VerifyKeyResponse, error) {
 	if err := keymat.Validate(req.GetPlaintext(), ""); err != nil {
+		observability.SetRefusal(ctx, "not_found")
 		return notFound(), nil //nolint:nilerr // a malformed plaintext is a verify-time NOT_FOUND, not an RPC-level error
 	}
 	hash := keymat.Hash(req.GetPlaintext())
@@ -269,6 +271,7 @@ func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) 
 	k, err := s.store.GetKeyByHash(ctx, hash[:])
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			observability.SetRefusal(ctx, "not_found")
 			return notFound(), nil //nolint:nilerr // verify reports not-found as response data with no RPC error, matching the rate-limiter health-status contract
 		}
 		return nil, status.Errorf(codes.Internal, "lookup key: %v", err)
@@ -283,18 +286,22 @@ func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) 
 	}
 
 	if !k.Enabled {
+		observability.SetRefusal(ctx, "revoked")
 		resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_REVOKED
 		return resp, nil
 	}
 	if k.ExpiresAt != nil && !s.now().Before(*k.ExpiresAt) {
+		observability.SetRefusal(ctx, "expired")
 		resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_EXPIRED
 		return resp, nil
 	}
 	if k.RemainingUses == 0 {
+		observability.SetRefusal(ctx, "depleted")
 		resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_DEPLETED
 		return resp, nil
 	}
 	if !hasAllPermissions(k.Permissions, req.GetRequiredPermissions()) {
+		observability.SetRefusal(ctx, "forbidden")
 		resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_FORBIDDEN
 		return resp, nil
 	}
@@ -310,6 +317,7 @@ func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) 
 		resp.LimitDecisions = limitDecisionsToProto(decisions)
 		for _, d := range decisions {
 			if !d.Allowed {
+				observability.SetRefusal(ctx, "rate_limited")
 				resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_RATE_LIMITED
 				return resp, nil
 			}
@@ -319,6 +327,7 @@ func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) 
 	if k.RemainingUses > 0 {
 		if _, err := s.store.DecrementRemainingUses(ctx, k.KeyID); err != nil {
 			if errors.Is(err, store.ErrDepleted) {
+				observability.SetRefusal(ctx, "depleted")
 				resp.Result = apikeyv1.VerifyResult_VERIFY_RESULT_DEPLETED
 				return resp, nil
 			}

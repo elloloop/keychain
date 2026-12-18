@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/elloloop/keychain/keychainserver/store"
 )
 
@@ -25,6 +27,10 @@ type Options struct {
 	// Logger receives the server's structured logs. Optional; nil disables
 	// logging.
 	Logger *slog.Logger
+
+	// TracerProvider supplies OpenTelemetry spans for store and rate-limiter calls.
+	// Optional; nil installs a no-op provider.
+	TracerProvider trace.TracerProvider
 }
 
 // LimitDecision is the service-layer mirror of the wire LimitDecision; the

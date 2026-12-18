@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
@@ -107,10 +108,14 @@ func serve() error {
 		_ = tel.Shutdown(shutdownCtx)
 	}()
 
-	return serveWithContext(ctx, cfg, tel.Logger)
+	return serveWithDeps(ctx, cfg, tel.Logger, tel.TracerProvider)
 }
 
 func serveWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	return serveWithDeps(ctx, cfg, logger, nil)
+}
+
+func serveWithDeps(ctx context.Context, cfg config.Config, logger *slog.Logger, tp trace.TracerProvider) error {
 	st, closeStore, err := openStore(ctx, cfg, logger)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
@@ -118,15 +123,21 @@ func serveWithContext(ctx context.Context, cfg config.Config, logger *slog.Logge
 	defer closeStore()
 
 	kc, err := keychainserver.New(ctx, keychainserver.Options{
-		Store:       st,
-		RateLimiter: newFailClosedRateLimiter(cfg.RateLimiterAddr, logger),
-		Logger:      logger,
+		Store:          st,
+		RateLimiter:    newFailClosedRateLimiter(cfg.RateLimiterAddr, logger),
+		Logger:         logger,
+		TracerProvider: tp,
 	})
 	if err != nil {
 		return fmt.Errorf("keychainserver.New: %w", err)
 	}
 
-	server := grpc.NewServer()
+	server := grpc.NewServer(grpc.UnaryInterceptor(observability.UnaryServerInterceptor(observability.UnaryConfig{
+		Logger:          logger,
+		TracerProvider:  tp,
+		TrustedCallers:  cfg.TraceTrustedCallers,
+		TrustAllCallers: cfg.TraceTrustAllCallers,
+	})))
 	apikeyv1.RegisterApiKeyServiceServer(server, kc)
 	healthSrv := health.NewServer()
 	healthSrv.SetServingStatus("", healthgrpc.HealthCheckResponse_SERVING)
