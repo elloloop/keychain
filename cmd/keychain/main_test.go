@@ -503,3 +503,11 @@ func TestNewLoggerLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestServeRejectsInvalidOTelEndpoint(t *testing.T) {
+	t.Setenv("KEYCHAIN_STORE", "memory")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://collector.example.test:4318")
+	if err := serve(); err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_ENDPOINT") {
+		t.Fatalf("serve err = %v, want OTEL_EXPORTER_OTLP_ENDPOINT error", err)
+	}
+}
