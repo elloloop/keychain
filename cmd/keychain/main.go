@@ -24,6 +24,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -108,25 +111,33 @@ func serve() error {
 		_ = tel.Shutdown(shutdownCtx)
 	}()
 
-	return serveWithDeps(ctx, cfg, tel.Logger, tel.TracerProvider)
+	return serveWithDeps(ctx, cfg, tel.Logger, tel.TracerProvider, tel.MeterProvider)
 }
 
 func serveWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	return serveWithDeps(ctx, cfg, logger, nil)
+	return serveWithDeps(ctx, cfg, logger, nil, nil)
 }
 
-func serveWithDeps(ctx context.Context, cfg config.Config, logger *slog.Logger, tp trace.TracerProvider) error {
+func serveWithDeps(ctx context.Context, cfg config.Config, logger *slog.Logger, tp trace.TracerProvider, mp metric.MeterProvider) error {
 	st, closeStore, err := openStore(ctx, cfg, logger)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer closeStore()
 
+	reg := prometheus.NewRegistry()
+	rpcMetrics, err := observability.NewMetrics(reg, mp)
+	if err != nil {
+		return fmt.Errorf("metrics: %w", err)
+	}
+
 	kc, err := keychainserver.New(ctx, keychainserver.Options{
-		Store:          st,
-		RateLimiter:    newFailClosedRateLimiter(cfg.RateLimiterAddr, logger),
-		Logger:         logger,
-		TracerProvider: tp,
+		Store:             st,
+		RateLimiter:       newFailClosedRateLimiter(cfg.RateLimiterAddr, logger),
+		Logger:            logger,
+		TracerProvider:    tp,
+		MeterProvider:     mp,
+		MetricsRegisterer: reg,
 	})
 	if err != nil {
 		return fmt.Errorf("keychainserver.New: %w", err)
@@ -135,6 +146,7 @@ func serveWithDeps(ctx context.Context, cfg config.Config, logger *slog.Logger, 
 	server := grpc.NewServer(grpc.UnaryInterceptor(observability.UnaryServerInterceptor(observability.UnaryConfig{
 		Logger:          logger,
 		TracerProvider:  tp,
+		Metrics:         rpcMetrics,
 		TrustedCallers:  cfg.TraceTrustedCallers,
 		TrustAllCallers: cfg.TraceTrustAllCallers,
 	})))
@@ -151,7 +163,7 @@ func serveWithDeps(ctx context.Context, cfg config.Config, logger *slog.Logger, 
 	}
 	logger.Info("gRPC listening", "addr", cfg.GRPCBindAddr)
 
-	metricsSrv := startMetricsServer(ctx, cfg.MetricsBindAddr, logger)
+	metricsSrv := startMetricsServerWithGatherer(ctx, cfg.MetricsBindAddr, logger, reg)
 
 	return serveUntilDone(ctx, server, lis, metricsSrv, logger)
 }
@@ -231,10 +243,17 @@ func (r *failClosedRateLimiter) Consume(_ context.Context, refs []store.LimitRef
 // ---------------------------------------------------------------------------
 
 func startMetricsServer(ctx context.Context, addr string, logger *slog.Logger) *http.Server {
+	return startMetricsServerWithGatherer(ctx, addr, logger, nil)
+}
+
+func startMetricsServerWithGatherer(ctx context.Context, addr string, logger *slog.Logger, gatherer prometheus.Gatherer) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	if gatherer != nil {
+		mux.Handle("/metrics", promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,

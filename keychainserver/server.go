@@ -3,6 +3,7 @@ package keychainserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -27,10 +28,11 @@ import (
 type Server struct {
 	apikeyv1.UnimplementedApiKeyServiceServer
 
-	store  store.Store
-	rl     RateLimiter
-	logger *slog.Logger
-	now    func() time.Time
+	store   store.Store
+	rl      RateLimiter
+	logger  *slog.Logger
+	metrics *observability.Metrics
+	now     func() time.Time
 }
 
 var newKeyMaterial = keymat.New
@@ -52,11 +54,16 @@ func New(_ context.Context, opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(discardWriter{}, &slog.HandlerOptions{Level: slog.LevelError}))
 	}
+	metrics, err := observability.NewMetrics(opts.MetricsRegisterer, opts.MeterProvider)
+	if err != nil {
+		return nil, fmt.Errorf("keychainserver: metrics: %w", err)
+	}
 	return &Server{
-		store:  wrapStoreWithTracer(opts.Store, opts.TracerProvider),
-		rl:     wrapRateLimiterWithTracer(opts.RateLimiter, opts.TracerProvider),
-		logger: logger,
-		now:    func() time.Time { return time.Now().UTC() },
+		store:   wrapStoreWithTelemetry(opts.Store, opts.TracerProvider, metrics),
+		rl:      wrapRateLimiterWithTelemetry(opts.RateLimiter, opts.TracerProvider, metrics),
+		logger:  logger,
+		metrics: metrics,
+		now:     func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -262,6 +269,32 @@ func (s *Server) ListKeys(ctx context.Context, req *apikeyv1.ListKeysRequest) (*
 // lookup, enabled/expiry/credit, permission, rate-limit. Side effects
 // (touch + decrement) happen only on a VALID decision.
 func (s *Server) VerifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) (*apikeyv1.VerifyKeyResponse, error) {
+	resp, err := s.verifyKey(ctx, req)
+	s.metrics.RecordVerifyResult(ctx, verifyResultLabel(resp, err))
+	return resp, err
+}
+
+var verifyResultNames = map[apikeyv1.VerifyResult]string{
+	apikeyv1.VerifyResult_VERIFY_RESULT_VALID:        "valid",
+	apikeyv1.VerifyResult_VERIFY_RESULT_NOT_FOUND:    "not_found",
+	apikeyv1.VerifyResult_VERIFY_RESULT_REVOKED:      "revoked",
+	apikeyv1.VerifyResult_VERIFY_RESULT_EXPIRED:      "expired",
+	apikeyv1.VerifyResult_VERIFY_RESULT_DEPLETED:     "depleted",
+	apikeyv1.VerifyResult_VERIFY_RESULT_FORBIDDEN:    "forbidden",
+	apikeyv1.VerifyResult_VERIFY_RESULT_RATE_LIMITED: "rate_limited",
+}
+
+func verifyResultLabel(resp *apikeyv1.VerifyKeyResponse, err error) string {
+	if err != nil || resp == nil {
+		return "error"
+	}
+	if label, ok := verifyResultNames[resp.GetResult()]; ok {
+		return label
+	}
+	return "unknown"
+}
+
+func (s *Server) verifyKey(ctx context.Context, req *apikeyv1.VerifyKeyRequest) (*apikeyv1.VerifyKeyResponse, error) {
 	if err := keymat.Validate(req.GetPlaintext(), ""); err != nil {
 		observability.SetRefusal(ctx, "not_found")
 		return notFound(), nil //nolint:nilerr // a malformed plaintext is a verify-time NOT_FOUND, not an RPC-level error

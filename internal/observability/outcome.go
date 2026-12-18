@@ -126,6 +126,7 @@ func TrustedCallerSet(callers []string) map[string]bool {
 type UnaryConfig struct {
 	Logger          *slog.Logger
 	TracerProvider  trace.TracerProvider
+	Metrics         *Metrics
 	TrustedCallers  []string
 	TrustAllCallers bool
 	ResolvePeer     func(context.Context) (callingService string, verifiedIDs []string)
@@ -188,7 +189,11 @@ func UnaryServerInterceptor(cfg UnaryConfig) grpc.UnaryServerInterceptor {
 		}
 		span.End()
 
-		logOutcome(ctx, logger, method, resultCode, time.Since(start), span.SpanContext().TraceID().String(), callerTraceID, requestID, snapSvc, snapIDs, refusalReason, faultCause)
+		dur := time.Since(start)
+		if cfg.Metrics != nil {
+			cfg.Metrics.RecordRPC(ctx, method, resultCode, dur)
+		}
+		logOutcome(ctx, logger, method, resultCode, dur, span.SpanContext().TraceID().String(), callerTraceID, requestID, snapSvc, snapIDs, refusalReason, faultCause)
 		return resp, err
 	}
 }

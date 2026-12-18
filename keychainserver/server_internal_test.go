@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -407,4 +408,38 @@ func seededInternalServer(t *testing.T) (*Server, string) {
 		t.Fatalf("CreateApi: %v", err)
 	}
 	return svc, api.GetApi().GetApiId()
+}
+
+type errRegisterer struct{}
+
+func (errRegisterer) Register(prometheus.Collector) error  { return errors.New("reg fail") }
+func (errRegisterer) MustRegister(...prometheus.Collector) {}
+func (errRegisterer) Unregister(prometheus.Collector) bool { return false }
+
+func TestNewRejectsMetricRegistrationError(t *testing.T) {
+	if _, err := New(context.Background(), Options{Store: memory.New(), MetricsRegisterer: errRegisterer{}}); err == nil {
+		t.Fatal("New accepted failing MetricsRegisterer")
+	}
+}
+
+func TestTelemetryClassificationHelpers(t *testing.T) {
+	if got := verifyResultLabel(nil, errors.New("boom")); got != "error" {
+		t.Fatalf("verifyResultLabel(err) = %q, want error", got)
+	}
+	if got := verifyResultLabel(&apikeyv1.VerifyKeyResponse{Result: apikeyv1.VerifyResult(99)}, nil); got != "unknown" {
+		t.Fatalf("verifyResultLabel(unknown) = %q, want unknown", got)
+	}
+	for err, want := range map[error]string{
+		nil:               "ok",
+		store.ErrNotFound: "not_found",
+		store.ErrConflict: "conflict",
+		store.ErrDepleted: "depleted",
+	} {
+		if got := storeResultLabel(err); got != want {
+			t.Fatalf("storeResultLabel(%v) = %q, want %q", err, got, want)
+		}
+	}
+	if got := storeResultLabel(errors.New("db err")); got != "error" {
+		t.Fatalf("storeResultLabel(other) = %q, want error", got)
+	}
 }

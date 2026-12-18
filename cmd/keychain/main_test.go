@@ -17,7 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+
 	"github.com/elloloop/keychain/internal/config"
+	"github.com/elloloop/keychain/internal/observability"
 	"github.com/elloloop/keychain/keychainserver/store"
 	"google.golang.org/grpc"
 )
@@ -509,5 +514,53 @@ func TestServeRejectsInvalidOTelEndpoint(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://collector.example.test:4318")
 	if err := serve(); err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_ENDPOINT") {
 		t.Fatalf("serve err = %v, want OTEL_EXPORTER_OTLP_ENDPOINT error", err)
+	}
+}
+
+func TestStartMetricsServerWithGathererServesMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m, err := observability.NewMetrics(reg, nil)
+	if err != nil {
+		t.Fatalf("NewMetrics: %v", err)
+	}
+	m.RecordVerifyResult(context.Background(), "valid")
+
+	srv := startMetricsServerWithGatherer(context.Background(), "127.0.0.1:0", discardLogger(), reg)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rr := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "keychain_verify_results_total") {
+		t.Fatalf("missing keychain_verify_results_total in /metrics output:\n%s", rr.Body.String())
+	}
+}
+
+type failingMeterProvider struct{ metricnoop.MeterProvider }
+
+func (failingMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter { return failingMeter{} }
+
+type failingMeter struct{ metricnoop.Meter }
+
+func (failingMeter) Int64Counter(string, ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	return nil, errors.New("meter down")
+}
+
+func (failingMeter) Float64Histogram(string, ...metric.Float64HistogramOption) (metric.Float64Histogram, error) {
+	return nil, errors.New("meter down")
+}
+
+func TestServeWithDepsReturnsMetricsError(t *testing.T) {
+	err := serveWithDeps(context.Background(), config.Config{
+		GRPCBindAddr:    "127.0.0.1:0",
+		MetricsBindAddr: "127.0.0.1:0",
+		Store:           config.StoreMemory,
+		LogLevel:        "error",
+	}, discardLogger(), nil, failingMeterProvider{})
+	if err == nil || !strings.Contains(err.Error(), "metrics:") {
+		t.Fatalf("serveWithDeps err = %v, want metrics error", err)
 	}
 }
