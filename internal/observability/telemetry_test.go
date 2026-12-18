@@ -121,6 +121,25 @@ func TestSetupHTTPAndGRPCExportersAndShutdown(t *testing.T) {
 		_ = tel.Shutdown(ctx)
 	})
 
+	t.Run("logs disabled falls back to base handler", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+		t.Setenv("OTEL_LOGS_EXPORTER", "none")
+
+		tel, err := Setup(context.Background(), SetupOptions{StdoutWriter: io.Discard})
+		if err != nil {
+			t.Fatalf("Setup traces+metrics only: %v", err)
+		}
+		_ = tel.Shutdown(context.Background())
+	})
+
+	t.Run("default stdout writer when nil", func(t *testing.T) {
+		tel, err := Setup(context.Background(), SetupOptions{})
+		if err != nil {
+			t.Fatalf("Setup nil writer: %v", err)
+		}
+		_ = tel.Shutdown(context.Background())
+	})
+
 	t.Run("invalid env errors", func(t *testing.T) {
 		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://bad.example.test")
 		if _, err := Setup(context.Background(), SetupOptions{}); err == nil {

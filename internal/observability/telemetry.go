@@ -91,28 +91,57 @@ func Setup(ctx context.Context, opts SetupOptions) (*Telemetry, error) {
 	}
 
 	res := buildResource(ctx, cfg.ServiceName, opts.Version)
-	var logHandler slog.Handler = baseHandler
-
-	if err := tel.setupTraces(ctx, cfg, res); err != nil {
+	logHandler, err := tel.initSignals(ctx, cfg, res, baseHandler)
+	if err != nil {
 		_ = tel.Shutdown(ctx)
 		return nil, err
-	}
-	if err := tel.setupMetrics(ctx, cfg, res); err != nil {
-		_ = tel.Shutdown(ctx)
-		return nil, err
-	}
-	if cfg.Logs.Enabled {
-		lp, err := tel.setupLogs(ctx, cfg, res)
-		if err != nil {
-			_ = tel.Shutdown(ctx)
-			return nil, err
-		}
-		logHandler = newFanoutHandler(baseHandler, otelslog.NewHandler(InstrumentationScope, otelslog.WithLoggerProvider(lp)))
 	}
 
 	tel.Logger = slog.New(logHandler)
 	reporter.setLogger(slog.New(baseHandler))
 	return tel, nil
+}
+
+func (t *Telemetry) initSignals(ctx context.Context, cfg Config, res *resource.Resource, baseHandler slog.Handler) (slog.Handler, error) {
+	if cfg.Traces.Enabled {
+		sampler, _ := cfg.BuildSampler()
+		exp, err := newTraceExporter(ctx, cfg.Traces)
+		if err != nil {
+			return nil, err
+		}
+		tp := sdktrace.NewTracerProvider(
+			sdktrace.WithBatcher(exp),
+			sdktrace.WithSampler(sampler),
+			sdktrace.WithResource(res),
+		)
+		t.TracerProvider = tp
+		t.shutdowns = append(t.shutdowns, tp.Shutdown)
+	}
+	if cfg.Metrics.Enabled {
+		exp, err := newMetricExporter(ctx, cfg.Metrics)
+		if err != nil {
+			return nil, err
+		}
+		mp := sdkmetric.NewMeterProvider(
+			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp)),
+			sdkmetric.WithResource(res),
+		)
+		t.MeterProvider = mp
+		t.shutdowns = append(t.shutdowns, mp.Shutdown)
+	}
+	if cfg.Logs.Enabled {
+		exp, err := newLogExporter(ctx, cfg.Logs)
+		if err != nil {
+			return nil, err
+		}
+		lp := sdklog.NewLoggerProvider(
+			sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)),
+			sdklog.WithResource(res),
+		)
+		t.shutdowns = append(t.shutdowns, lp.Shutdown)
+		return newFanoutHandler(baseHandler, otelslog.NewHandler(InstrumentationScope, otelslog.WithLoggerProvider(lp))), nil
+	}
+	return baseHandler, nil
 }
 
 // Shutdown flushes and shuts down enabled OTel providers within a bounded deadline.
@@ -132,55 +161,6 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func (t *Telemetry) setupTraces(ctx context.Context, cfg Config, res *resource.Resource) error {
-	if !cfg.Traces.Enabled {
-		return nil
-	}
-	sampler, _ := cfg.BuildSampler()
-	exp, err := newTraceExporter(ctx, cfg.Traces)
-	if err != nil {
-		return err
-	}
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exp),
-		sdktrace.WithSampler(sampler),
-		sdktrace.WithResource(res),
-	)
-	t.TracerProvider = tp
-	t.shutdowns = append(t.shutdowns, tp.Shutdown)
-	return nil
-}
-
-func (t *Telemetry) setupMetrics(ctx context.Context, cfg Config, res *resource.Resource) error {
-	if !cfg.Metrics.Enabled {
-		return nil
-	}
-	exp, err := newMetricExporter(ctx, cfg.Metrics)
-	if err != nil {
-		return err
-	}
-	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp)),
-		sdkmetric.WithResource(res),
-	)
-	t.MeterProvider = mp
-	t.shutdowns = append(t.shutdowns, mp.Shutdown)
-	return nil
-}
-
-func (t *Telemetry) setupLogs(ctx context.Context, cfg Config, res *resource.Resource) (*sdklog.LoggerProvider, error) {
-	exp, err := newLogExporter(ctx, cfg.Logs)
-	if err != nil {
-		return nil, err
-	}
-	lp := sdklog.NewLoggerProvider(
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)),
-		sdklog.WithResource(res),
-	)
-	t.shutdowns = append(t.shutdowns, lp.Shutdown)
-	return lp, nil
 }
 
 func buildResource(ctx context.Context, serviceName, version string) *resource.Resource {
