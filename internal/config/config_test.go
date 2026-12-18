@@ -257,3 +257,29 @@ func TestJSONIncludesEveryField(t *testing.T) {
 		t.Fatalf("JSON emitted invalid JSON: %v", err)
 	}
 }
+
+func TestLoadTraceTrustSettingsAndValidation(t *testing.T) {
+	t.Setenv("KEYCHAIN_TRACE_TRUSTED_CALLERS", "gateway, billing , , admin ")
+	t.Setenv("KEYCHAIN_TRACE_TRUST_ALL_CALLERS", "true")
+
+	c := config.Load()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if !c.TraceTrustAllCallers {
+		t.Fatal("TraceTrustAllCallers = false, want true")
+	}
+	if len(c.TraceTrustedCallers) != 3 || c.TraceTrustedCallers[0] != "gateway" || c.TraceTrustedCallers[1] != "billing" || c.TraceTrustedCallers[2] != "admin" {
+		t.Fatalf("TraceTrustedCallers = %+v", c.TraceTrustedCallers)
+	}
+
+	t.Setenv("KEYCHAIN_TRACE_TRUSTED_CALLERS", " , ")
+	t.Setenv("KEYCHAIN_TRACE_TRUST_ALL_CALLERS", "not-a-bool")
+	bad := config.Load()
+	if len(bad.TraceTrustedCallers) != 0 {
+		t.Fatalf("expected empty TraceTrustedCallers, got %+v", bad.TraceTrustedCallers)
+	}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "KEYCHAIN_TRACE_TRUST_ALL_CALLERS") {
+		t.Fatalf("Validate err = %v, want KEYCHAIN_TRACE_TRUST_ALL_CALLERS error", err)
+	}
+}

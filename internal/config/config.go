@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -22,24 +23,37 @@ const (
 // Config is the resolved runtime configuration. Zero-value fields fall
 // back to documented defaults; see Load.
 type Config struct {
-	GRPCBindAddr    string      `json:"grpc_bind_addr"`
-	MetricsBindAddr string      `json:"metrics_bind_addr"`
-	Store           StoreDriver `json:"store"`
-	PostgresURL     string      `json:"postgres_url"`
-	RateLimiterAddr string      `json:"rate_limiter_addr"`
-	LogLevel        string      `json:"log_level"`
+	GRPCBindAddr         string      `json:"grpc_bind_addr"`
+	MetricsBindAddr      string      `json:"metrics_bind_addr"`
+	Store                StoreDriver `json:"store"`
+	PostgresURL          string      `json:"postgres_url"`
+	RateLimiterAddr      string      `json:"rate_limiter_addr"`
+	LogLevel             string      `json:"log_level"`
+	TraceTrustedCallers  []string    `json:"trace_trusted_callers,omitempty"`
+	TraceTrustAllCallers bool        `json:"trace_trust_all_callers"`
+
+	traceTrustAllErr error
 }
 
 // Load reads KEYCHAIN_* env vars and returns a Config with documented
 // defaults filled in. Run Validate() before using the result.
 func Load() Config {
 	c := Config{
-		GRPCBindAddr:    getEnv("KEYCHAIN_GRPC_BIND_ADDR", "0.0.0.0:8080"),
-		MetricsBindAddr: getEnv("KEYCHAIN_METRICS_BIND_ADDR", "0.0.0.0:9090"),
-		Store:           StoreDriver(strings.ToLower(getEnv("KEYCHAIN_STORE", ""))),
-		PostgresURL:     getEnv("KEYCHAIN_POSTGRES_URL", ""),
-		RateLimiterAddr: getEnv("KEYCHAIN_RATELIMITER_ADDR", ""),
-		LogLevel:        strings.ToLower(getEnv("KEYCHAIN_LOG_LEVEL", "info")),
+		GRPCBindAddr:        getEnv("KEYCHAIN_GRPC_BIND_ADDR", "0.0.0.0:8080"),
+		MetricsBindAddr:     getEnv("KEYCHAIN_METRICS_BIND_ADDR", "0.0.0.0:9090"),
+		Store:               StoreDriver(strings.ToLower(getEnv("KEYCHAIN_STORE", ""))),
+		PostgresURL:         getEnv("KEYCHAIN_POSTGRES_URL", ""),
+		RateLimiterAddr:     getEnv("KEYCHAIN_RATELIMITER_ADDR", ""),
+		LogLevel:            strings.ToLower(getEnv("KEYCHAIN_LOG_LEVEL", "info")),
+		TraceTrustedCallers: parseCSV(os.Getenv("KEYCHAIN_TRACE_TRUSTED_CALLERS")),
+	}
+	if raw := strings.TrimSpace(os.Getenv("KEYCHAIN_TRACE_TRUST_ALL_CALLERS")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			c.traceTrustAllErr = fmt.Errorf("KEYCHAIN_TRACE_TRUST_ALL_CALLERS=%q is unsupported; use a boolean", raw)
+		} else {
+			c.TraceTrustAllCallers = v
+		}
 	}
 	// Store driver auto-selection: if KEYCHAIN_STORE is unset, use postgres
 	// when a URL is provided, otherwise memory (useful for local dev).
@@ -79,7 +93,23 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("KEYCHAIN_LOG_LEVEL=%q is unsupported", c.LogLevel)
 	}
+	if c.traceTrustAllErr != nil {
+		return c.traceTrustAllErr
+	}
 	return nil
+}
+
+func parseCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func validatePostgresURL(raw string) error {

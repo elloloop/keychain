@@ -31,6 +31,7 @@ import (
 
 	apikeyv1 "github.com/elloloop/keychain/gen/apikey/v1"
 	"github.com/elloloop/keychain/internal/config"
+	"github.com/elloloop/keychain/internal/observability"
 	"github.com/elloloop/keychain/keychainserver"
 	"github.com/elloloop/keychain/keychainserver/store"
 	"github.com/elloloop/keychain/keychainserver/store/memory"
@@ -90,11 +91,23 @@ func serve() error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	logger := newLogger(cfg.LogLevel)
 	ctx, stop := notifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return serveWithContext(ctx, cfg, logger)
+	tel, err := observability.Setup(ctx, observability.SetupOptions{
+		Level:   slogLevel(cfg.LogLevel),
+		Version: version,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tel.Shutdown(shutdownCtx)
+	}()
+
+	return serveWithContext(ctx, cfg, tel.Logger)
 }
 
 func serveWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
@@ -260,17 +273,19 @@ func gracefulStopWithTimeout(grpcSrv grpcStopper, metricsSrv *http.Server, logge
 	shutdownMetrics(metricsSrv)
 }
 
-func newLogger(level string) *slog.Logger {
-	var lvl slog.Level
+func slogLevel(level string) slog.Level {
 	switch level {
 	case "debug":
-		lvl = slog.LevelDebug
+		return slog.LevelDebug
 	case "warn":
-		lvl = slog.LevelWarn
+		return slog.LevelWarn
 	case "error":
-		lvl = slog.LevelError
+		return slog.LevelError
 	default:
-		lvl = slog.LevelInfo
+		return slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
+}
+
+func newLogger(level string) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slogLevel(level)}))
 }
