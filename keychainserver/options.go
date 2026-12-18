@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/elloloop/keychain/keychainserver/store"
@@ -31,6 +33,14 @@ type Options struct {
 	// TracerProvider supplies OpenTelemetry spans for store and rate-limiter calls.
 	// Optional; nil installs a no-op provider.
 	TracerProvider trace.TracerProvider
+
+	// MeterProvider supplies OpenTelemetry metrics pushed via OTLP. Optional;
+	// nil installs a no-op provider.
+	MeterProvider metric.MeterProvider
+
+	// MetricsRegisterer receives Prometheus metric registrations for /metrics.
+	// Optional; nil uses an isolated registry.
+	MetricsRegisterer prometheus.Registerer
 }
 
 // LimitDecision is the service-layer mirror of the wire LimitDecision; the
